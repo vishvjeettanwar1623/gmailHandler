@@ -4,11 +4,13 @@ import React, { useEffect, useState, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAccountStore } from '@/store/accountStore';
 import { useMailStore } from '@/store/mailStore';
-import { fetchEmailBody, sendEmail } from '@/lib/gmail';
+import { fetchEmailBody, sendEmail, scheduleEmail } from '@/lib/gmail';
 import { useToast } from '@/store/toastStore';
 import MailList from '@/components/MailList';
 import ReadingPane from '@/components/ReadingPane';
 import { Email } from '@/types';
+import { getTemplates, Template } from '@/lib/templates';
+import { useRef } from 'react';
 
 function ComposeContent() {
   const router = useRouter();
@@ -21,6 +23,7 @@ function ComposeContent() {
   const replyToId = searchParams.get('replyTo');
   const forwardOfId = searchParams.get('forwardOf');
   const accountIdParam = searchParams.get('accountId');
+  const draftParam = searchParams.get('draft');
 
   // Input states
   const [selectedAccountId, setSelectedAccountId] = useState('');
@@ -28,13 +31,100 @@ function ComposeContent() {
   const [cc, setCc] = useState('');
   const [showCc, setShowCc] = useState(false);
   const [subject, setSubject] = useState('');
-  const [body, setBody] = useState('');
+  const [body, setBody] = useState(draftParam ? decodeURIComponent(draftParam) : '');
   const [originalEmail, setOriginalEmail] = useState<Email | null>(null);
 
   const [isLoadingOriginal, setIsLoadingOriginal] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showDiscardConfirm, setShowDiscardConfirm] = useState(false);
+
+  const [templates, setTemplates] = useState<Template[]>([]);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Send later states
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleDate, setScheduleDate] = useState('');
+  const [scheduleTime, setScheduleTime] = useState('');
+  const [schedulePreset, setSchedulePreset] = useState<'tomorrow_morning' | 'tomorrow_evening' | 'monday_morning' | 'custom'>('tomorrow_morning');
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+
+  const getPresetDateTime = (preset: 'tomorrow_morning' | 'tomorrow_evening' | 'monday_morning') => {
+    const now = new Date();
+    const result = new Date(now);
+    
+    if (preset === 'tomorrow_morning') {
+      result.setDate(result.getDate() + 1);
+      result.setHours(8, 0, 0, 0);
+    } else if (preset === 'tomorrow_evening') {
+      result.setDate(result.getDate() + 1);
+      result.setHours(18, 0, 0, 0);
+    } else if (preset === 'monday_morning') {
+      const daysUntilMonday = (8 - result.getDay()) % 7 || 7;
+      result.setDate(result.getDate() + daysUntilMonday);
+      result.setHours(8, 0, 0, 0);
+    }
+    
+    return result;
+  };
+
+  const updateInputsForPreset = (preset: 'tomorrow_morning' | 'tomorrow_evening' | 'monday_morning') => {
+    const dt = getPresetDateTime(preset);
+    const yyyy = dt.getFullYear();
+    const mm = String(dt.getMonth() + 1).padStart(2, '0');
+    const dd = String(dt.getDate()).padStart(2, '0');
+    setScheduleDate(`${yyyy}-${mm}-${dd}`);
+    const hh = String(dt.getHours()).padStart(2, '0');
+    const min = String(dt.getMinutes()).padStart(2, '0');
+    setScheduleTime(`${hh}:${min}`);
+    setSchedulePreset(preset);
+  };
+
+  useEffect(() => {
+    if (scheduleOpen) {
+      updateInputsForPreset('tomorrow_morning');
+      setScheduleError(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scheduleOpen]);
+
+  useEffect(() => {
+    getTemplates()
+      .then(setTemplates)
+      .catch((err) => console.error('Failed to load templates:', err));
+  }, []);
+
+  // Focus and move cursor to start if draft is provided
+  useEffect(() => {
+    if (draftParam && textareaRef.current) {
+      textareaRef.current.focus();
+      textareaRef.current.setSelectionRange(0, 0);
+    }
+  }, [draftParam]);
+
+  const handleInsertTemplate = (templateBodyText: string) => {
+    const textarea = textareaRef.current;
+    if (!textarea) {
+      setBody(body + templateBodyText);
+      setTemplatesOpen(false);
+      return;
+    }
+
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const currentText = textarea.value;
+
+    const nextText = currentText.substring(0, start) + templateBodyText + currentText.substring(end);
+    setBody(nextText);
+    setTemplatesOpen(false);
+
+    setTimeout(() => {
+      textarea.focus();
+      const nextCursorPos = start + templateBodyText.length;
+      textarea.setSelectionRange(nextCursorPos, nextCursorPos);
+    }, 0);
+  };
 
   // Set default sender account
   useEffect(() => {
@@ -159,6 +249,74 @@ function ComposeContent() {
     }
   };
 
+  const handleSchedule = async () => {
+    setScheduleError(null);
+    if (!to.trim()) {
+      setScheduleError('The "To" field is required.');
+      return;
+    }
+    if (!subject.trim()) {
+      setScheduleError('The "Subject" is required.');
+      return;
+    }
+    if (!body.trim()) {
+      setScheduleError('The "Body" is required.');
+      return;
+    }
+
+    const targetDate = new Date(`${scheduleDate}T${scheduleTime}`);
+    const now = new Date();
+    if (isNaN(targetDate.getTime())) {
+      setScheduleError('Invalid date or time.');
+      return;
+    }
+    if (targetDate.getTime() < now.getTime() + 60 * 1000) {
+      setScheduleError('Send time must be at least 1 minute in the future.');
+      return;
+    }
+
+    setIsSending(true);
+
+    try {
+      const toList = to.split(',').map((email) => email.trim()).filter(Boolean);
+      const ccList = cc ? cc.split(',').map((email) => email.trim()).filter(Boolean) : [];
+      
+      const originalText = getOriginalMessageText();
+      const fullBodyText = body + originalText;
+      const bodyHtml = `<div style="font-family: sans-serif; font-size: 14px; color: #111111; white-space: pre-wrap;">${fullBodyText}</div>`;
+
+      let inReplyTo: string | undefined = undefined;
+      let references: string | undefined = undefined;
+
+      if (replyToId && originalEmail) {
+        inReplyTo = `<${originalEmail.id}@mail.gmail.com>`;
+        references = `<${originalEmail.id}@mail.gmail.com>`;
+      }
+
+      const sendAt = Math.floor(targetDate.getTime() / 1000);
+
+      await scheduleEmail({
+        accountId: selectedAccountId,
+        to: toList,
+        cc: ccList,
+        subject,
+        bodyHtml,
+        inReplyTo,
+        references,
+        sendAt,
+      });
+
+      addToast(`Scheduled for ${targetDate.toLocaleString()} ✓`);
+      setScheduleOpen(false);
+      router.push('/');
+    } catch (err) {
+      console.error('Failed to schedule email:', err);
+      setScheduleError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsSending(false);
+    }
+  };
+
   const handleDiscardClick = () => {
     if (body.trim() || to.trim() || subject.trim()) {
       setShowDiscardConfirm(true);
@@ -269,6 +427,7 @@ function ComposeContent() {
             ) : (
               <>
                 <textarea
+                  ref={textareaRef}
                   value={body}
                   onChange={(e) => setBody(e.target.value)}
                   placeholder="Write your email here..."
@@ -310,19 +469,170 @@ function ComposeContent() {
               )}
             </button>
 
-            {/* Schedule Send Button (Phase 3 Placeholder) */}
-            <div className="relative group">
+            {/* Templates Selector Button */}
+            <div className="relative">
               <button
-                disabled
-                className="p-2 rounded hover:bg-[#242424] text-gray-500 transition cursor-not-allowed"
+                type="button"
+                onClick={() => setTemplatesOpen(!templatesOpen)}
+                className="px-4 py-2 rounded border border-[#2a2a2a] hover:bg-[#202020] text-gray-400 hover:text-white transition text-xs font-semibold"
+              >
+                Templates
+              </button>
+              {templatesOpen && (
+                <div className="absolute bottom-full mb-2 left-0 w-64 rounded-md bg-[#161616] border border-[#2a2a2a] shadow-xl z-50 p-2 text-left max-h-60 overflow-y-auto">
+                  <div className="text-[10px] font-semibold text-gray-500 px-2 pb-1.5 uppercase tracking-wider">
+                    Insert Template
+                  </div>
+                  {templates.length > 0 ? (
+                    <div className="space-y-1">
+                      {templates.map((t) => (
+                        <button
+                          key={t.id}
+                          onClick={() => handleInsertTemplate(t.body)}
+                          className="w-full text-left px-2 py-1.5 rounded text-xs text-gray-300 hover:bg-[#202020] hover:text-white transition truncate block"
+                          title={t.body}
+                        >
+                          <span className="font-semibold block truncate">{t.name}</span>
+                          <span className="text-[10px] text-gray-500 block truncate">{t.body}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-[10px] text-gray-500 px-2 py-1 italic">
+                      No templates saved. Add some in settings!
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Schedule Send Button */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setScheduleOpen(!scheduleOpen)}
+                disabled={isSending}
+                className={`p-2 rounded hover:bg-[#202020] transition ${
+                  scheduleOpen ? 'bg-[#202020] text-blue-500' : 'text-gray-400 hover:text-white'
+                }`}
+                title="Schedule send (Send later)"
               >
                 <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
                   <path strokeLinecap="round" strokeLinejoin="round" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                 </svg>
               </button>
-              <span className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 hidden group-hover:block bg-[#222222] border border-[#333333] text-white text-[10px] px-2 py-1 rounded shadow-lg whitespace-nowrap z-50">
-                Coming soon (Schedule send)
-              </span>
+
+              {scheduleOpen && (
+                <div className="absolute bottom-full mb-2 left-0 w-80 rounded-md bg-[#161616] border border-[#2a2a2a] shadow-2xl z-50 p-4 text-left space-y-4 animate-fade-in">
+                  <div className="text-xs font-bold text-white border-b border-[#2a2a2a] pb-2">
+                    Send later
+                  </div>
+                  
+                  {/* Custom Date/Time inputs */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider block mb-1">Date</label>
+                      <input
+                        type="date"
+                        value={scheduleDate}
+                        onChange={(e) => {
+                          setScheduleDate(e.target.value);
+                          setSchedulePreset('custom');
+                        }}
+                        className="w-full bg-[#202020] border border-[#2a2a2a] rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider block mb-1">Time</label>
+                      <input
+                        type="time"
+                        value={scheduleTime}
+                        onChange={(e) => {
+                          setScheduleTime(e.target.value);
+                          setSchedulePreset('custom');
+                        }}
+                        className="w-full bg-[#202020] border border-[#2a2a2a] rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Presets */}
+                  <div>
+                    <label className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider block mb-2">Preset options</label>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => updateInputsForPreset('tomorrow_morning')}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition ${
+                          schedulePreset === 'tomorrow_morning'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-[#202020] text-gray-300 hover:bg-[#282828] hover:text-white'
+                        }`}
+                      >
+                        Tomorrow morning
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateInputsForPreset('tomorrow_evening')}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition ${
+                          schedulePreset === 'tomorrow_evening'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-[#202020] text-gray-300 hover:bg-[#282828] hover:text-white'
+                        }`}
+                      >
+                        Tomorrow evening
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateInputsForPreset('monday_morning')}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition ${
+                          schedulePreset === 'monday_morning'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-[#202020] text-gray-300 hover:bg-[#282828] hover:text-white'
+                        }`}
+                      >
+                        Monday morning
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSchedulePreset('custom')}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition ${
+                          schedulePreset === 'custom'
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-[#202020] text-gray-300 hover:bg-[#282828] hover:text-white'
+                        }`}
+                      >
+                        Custom
+                      </button>
+                    </div>
+                  </div>
+
+                  {scheduleError && (
+                    <div className="text-[11px] text-red-500 font-medium leading-normal bg-red-950/20 border border-red-500/20 rounded p-2">
+                      {scheduleError}
+                    </div>
+                  )}
+
+                  {/* Actions */}
+                  <div className="flex justify-end space-x-2 border-t border-[#2a2a2a] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => setScheduleOpen(false)}
+                      className="px-3 py-1.5 rounded text-xs font-semibold text-gray-400 hover:text-white hover:bg-[#202020] transition"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSchedule}
+                      disabled={isSending}
+                      className="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs transition disabled:opacity-50"
+                    >
+                      {isSending ? 'Scheduling...' : 'Schedule'}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <button
