@@ -10,6 +10,7 @@ pub mod notification;
 pub mod db;
 pub mod tray;
 pub mod commands;
+pub mod openrouter_client;
 
 const GOOGLE_CLIENT_ID: &str = env!("GOOGLE_CLIENT_ID");
 const GOOGLE_CLIENT_SECRET: &str = env!("GOOGLE_CLIENT_SECRET");
@@ -47,6 +48,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::add_account,
+            commands::cancel_oauth_flow,
             commands::remove_account,
             commands::list_accounts,
             commands::get_valid_token,
@@ -61,6 +63,23 @@ fn main() {
             commands::get_notification_rule_cmd,
             commands::save_notification_rule,
             commands::set_poll_interval,
+            commands::update_account_color,
+            commands::search_emails,
+            commands::get_templates,
+            commands::create_template,
+            commands::update_template,
+            commands::delete_template,
+            commands::trash_email,
+            commands::toggle_read,
+            commands::save_openrouter_key,
+            commands::get_openrouter_key,
+            commands::delete_openrouter_key,
+            commands::get_ai_settings_cmd,
+            commands::save_ai_settings_cmd,
+            commands::generate_draft_reply_cmd,
+            commands::schedule_email,
+            commands::get_scheduled_emails,
+            commands::cancel_scheduled_email,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Axiom Mail");

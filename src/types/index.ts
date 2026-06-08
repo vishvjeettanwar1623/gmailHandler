@@ -73,3 +73,23 @@ export interface AppSettings {
   composeShortcut: string;       // e.g. "CmdOrCtrl+N"
   pollIntervalSeconds: number;   // Default poll interval
 }
+
+export interface AiSettings {
+  accountId: string;
+  aiFilterEnabled: boolean;
+  aiDraftEnabled: boolean;
+  model: string;
+}
+
+export interface ScheduledEmail {
+  id: string;
+  accountId: string;
+  toAddresses: string[];
+  ccAddresses: string[];
+  subject: string;
+  bodyHtml: string;
+  sendAt: number;
+  createdAt: number;
+  status: 'pending' | 'sent' | 'failed';
+}
+
