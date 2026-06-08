@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { useAccountStore } from '@/store/accountStore';
-import { addAccount as triggerOAuthFlow } from '@/lib/accounts';
+import { addAccount as triggerOAuthFlow, cancelOAuth } from '@/lib/accounts';
 
 export default function OnboardingPage() {
   const addAccount = useAccountStore((s) => s.addAccount);
@@ -17,7 +17,12 @@ export default function OnboardingPage() {
       addAccount(newAccount);
     } catch (err) {
       console.error(err);
-      setErrorMsg('Failed to connect account — please try again');
+      const errMsg = String(err);
+      if (errMsg.includes('cancelled') || errMsg.includes('Cancel') || errMsg.includes('cancel')) {
+        setErrorMsg('Authentication cancelled');
+      } else {
+        setErrorMsg('Failed to connect account — please try again');
+      }
     } finally {
       setIsConnecting(false);
     }
@@ -48,16 +53,31 @@ export default function OnboardingPage() {
         {/* Action Button */}
         <div className="space-y-4 pt-4">
           {isConnecting ? (
-            <button
-              disabled
-              className="w-full py-3 px-4 rounded-md bg-[#1a1a1a] border border-[#2a2a2a] text-gray-400 flex items-center justify-center space-x-3 text-sm font-semibold cursor-not-allowed"
-            >
-              <svg className="animate-spin h-5 w-5 text-blue-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-              </svg>
-              <span>Connecting to Google...</span>
-            </button>
+            <div className="flex gap-2 w-full">
+              <button
+                disabled
+                className="flex-1 py-3 px-4 rounded-md bg-[#1a1a1a] border border-[#2a2a2a] text-gray-400 flex items-center justify-center space-x-3 text-sm font-semibold cursor-not-allowed"
+              >
+                <svg className="animate-spin h-5 w-5 text-blue-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                </svg>
+                <span>Connecting to Google...</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await cancelOAuth();
+                  } catch (e) {
+                    console.error("Failed to cancel OAuth flow", e);
+                  }
+                }}
+                className="px-4 py-3 bg-red-600 hover:bg-red-700 active:bg-red-800 text-white text-sm font-semibold rounded-md transition-colors flex items-center justify-center"
+              >
+                Cancel
+              </button>
+            </div>
           ) : (
             <button
               onClick={handleConnect}
