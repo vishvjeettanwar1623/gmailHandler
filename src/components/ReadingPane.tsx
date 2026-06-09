@@ -4,8 +4,9 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { useMailStore } from '@/store/mailStore';
 import { useAccountStore } from '@/store/accountStore';
-import { fetchEmailBody, toggleStarred, snoozeEmail } from '@/lib/gmail';
-import { Email } from '@/types';
+import { fetchEmailBody, toggleStarred, snoozeEmail, generateDraftReply } from '@/lib/gmail';
+import { getAiSettings } from '@/lib/ai';
+import { Email, AiSettings } from '@/types';
 import { useRouter } from 'next/navigation';
 import { useToast } from '@/store/toastStore';
 
@@ -36,7 +37,7 @@ function formatFullDate(timestamp: number): string {
 }
 
 export default function ReadingPane() {
-  const { selectedEmailId, emails, setEmails, selectEmail } = useMailStore();
+  const { selectedEmailId, emails, setEmails, selectEmail, searchResults } = useMailStore();
   const { accounts } = useAccountStore();
   const router = useRouter();
   const addToast = useToast();
@@ -46,6 +47,23 @@ export default function ReadingPane() {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [customSnoozeDate, setCustomSnoozeDate] = useState('');
+  const [aiSettings, setAiSettings] = useState<AiSettings | null>(null);
+  const [isGeneratingAiDraft, setIsGeneratingAiDraft] = useState(false);
+  const [emailDarkMode, setEmailDarkMode] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const saved = localStorage.getItem('axiom_email_dark_mode');
+      return saved !== 'false';
+    }
+    return true;
+  });
+
+  const toggleEmailDarkMode = () => {
+    setEmailDarkMode((prev) => {
+      const next = !prev;
+      localStorage.setItem('axiom_email_dark_mode', String(next));
+      return next;
+    });
+  };
 
   const getSnoozePresets = () => {
     const presets: { label: string; time: Date }[] = [];
@@ -116,7 +134,19 @@ export default function ReadingPane() {
     handleSnooze(date);
   };
 
-  const selectedEmailMetadata = emails.find((e) => e.id === selectedEmailId);
+  const selectedEmailMetadata =
+    emails.find((e) => e.id === selectedEmailId) ||
+    searchResults.find((e) => e.id === selectedEmailId);
+
+  useEffect(() => {
+    const handleToggleSnooze = () => {
+      if (selectedEmailId) {
+        setSnoozeOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('axiom:toggle_snooze', handleToggleSnooze);
+    return () => window.removeEventListener('axiom:toggle_snooze', handleToggleSnooze);
+  }, [selectedEmailId]);
 
   useEffect(() => {
     if (!selectedEmailId || !selectedEmailMetadata) {
@@ -149,29 +179,75 @@ export default function ReadingPane() {
     };
   }, [selectedEmailId, selectedEmailMetadata]);
 
-  // Iframe height dynamic resizing
+  useEffect(() => {
+    if (!emailDetails?.accountId) {
+      setAiSettings(null);
+      return;
+    }
+
+    let isSubscribed = true;
+    getAiSettings(emailDetails.accountId)
+      .then((settings) => {
+        if (isSubscribed) {
+          setAiSettings(settings);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to fetch AI settings:', err);
+      });
+
+    return () => {
+      isSubscribed = false;
+    };
+  }, [emailDetails?.accountId]);
+
+  const handleDraftWithAi = async () => {
+    if (!emailDetails) return;
+    setIsGeneratingAiDraft(true);
+    try {
+      const draftText = await generateDraftReply(emailDetails.id, emailDetails.accountId);
+      router.push(`/compose?replyTo=${emailDetails.id}&accountId=${emailDetails.accountId}&draft=${encodeURIComponent(draftText)}`);
+    } catch (err) {
+      console.error('Failed to generate AI draft reply:', err);
+      addToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsGeneratingAiDraft(false);
+    }
+  };
+
+  // Iframe height dynamic resizing & base styling
   useEffect(() => {
     const iframe = iframeRef.current;
     if (!iframe || !emailDetails?.bodyHtml) return;
 
-    const handleResize = () => {
-      if (iframe.contentWindow && iframe.contentDocument) {
-        iframe.style.height = `${iframe.contentDocument.documentElement.scrollHeight || iframe.contentDocument.body.scrollHeight}px`;
-      }
-    };
-
-    iframe.onload = () => {
-      // Force some base styles inside the iframe for dark mode compatibility
+    const injectStyles = () => {
       if (iframe.contentDocument) {
+        // Remove existing custom style tag if present to avoid piling them up
+        const existing = iframe.contentDocument.getElementById('axiom-custom-style');
+        if (existing) {
+          existing.remove();
+        }
+
         const style = iframe.contentDocument.createElement('style');
+        style.id = 'axiom-custom-style';
+
+        let doubleInvertStyle = '';
+        if (emailDarkMode) {
+          doubleInvertStyle = `
+            img, svg, video, [style*="background-image"] {
+              filter: invert(1) hue-rotate(180deg) !important;
+            }
+          `;
+        }
+
         style.textContent = `
           body {
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            color: #e5e7eb;
-            background-color: transparent;
+            color: #1a1a1a;
+            background-color: #ffffff;
             line-height: 1.6;
             margin: 0;
-            padding: 0;
+            padding: 24px;
             word-wrap: break-word;
           }
           a {
@@ -181,12 +257,23 @@ export default function ReadingPane() {
             max-width: 100%;
             height: auto;
           }
+          ${doubleInvertStyle}
         `;
         iframe.contentDocument.head.appendChild(style);
-        
-        handleResize();
+      }
+    };
 
-        // Use ResizeObserver inside the iframe to keep height synced if HTML shifts
+    const handleResize = () => {
+      if (iframe.contentWindow && iframe.contentDocument) {
+        iframe.style.height = `${iframe.contentDocument.documentElement.scrollHeight || iframe.contentDocument.body.scrollHeight}px`;
+      }
+    };
+
+    iframe.onload = () => {
+      injectStyles();
+      handleResize();
+
+      if (iframe.contentDocument) {
         const observer = new ResizeObserver(() => {
           handleResize();
         });
@@ -194,7 +281,13 @@ export default function ReadingPane() {
         return () => observer.disconnect();
       }
     };
-  }, [emailDetails?.bodyHtml]);
+
+    // If iframe is already loaded, update styles and height immediately
+    if (iframe.contentDocument && iframe.contentDocument.readyState === 'complete') {
+      injectStyles();
+      handleResize();
+    }
+  }, [emailDetails?.bodyHtml, emailDarkMode]);
 
   if (!selectedEmailId || !emailDetails) {
     return (
@@ -244,6 +337,31 @@ export default function ReadingPane() {
           >
             Reply
           </button>
+          {/* Draft with AI */}
+          {aiSettings?.aiDraftEnabled && (
+            <button
+              onClick={handleDraftWithAi}
+              disabled={isGeneratingAiDraft}
+              className="px-3 py-1.5 rounded text-xs font-semibold text-purple-400 hover:text-purple-300 hover:bg-purple-950/30 border border-purple-500/30 flex items-center transition disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {isGeneratingAiDraft ? (
+                <>
+                  <svg className="animate-spin h-3.5 w-3.5 mr-1.5 text-purple-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                  </svg>
+                  Generating...
+                </>
+              ) : (
+                <>
+                  <svg className="h-3.5 w-3.5 mr-1.5 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904L9 21l-.813-5.096L3 15l5.188-.813L9 9l.813 5.187L15 15l-5.187.813zM18 10.5l-.5 2.5-.5-2.5-2.5-.5 2.5-.5.5-2.5.5 2.5 2.5.5-2.5.5zM21 4.5l-.25 1.25-.25-1.25-1.25-.25 1.25-.25.25-1.25.25 1.25 1.25.25-1.25.25z" />
+                  </svg>
+                  Draft with AI
+                </>
+              )}
+            </button>
+          )}
           {/* Forward */}
           <button 
             onClick={() => router.push(`/compose?forwardOf=${emailDetails.id}&accountId=${emailDetails.accountId}`)}
@@ -300,7 +418,26 @@ export default function ReadingPane() {
           </div>
         </div>
 
-        <div>
+        <div className="flex items-center space-x-1">
+          {/* Dark Mode Toggle for HTML Email Body */}
+          <button
+            onClick={toggleEmailDarkMode}
+            className="p-1.5 rounded hover:bg-[#202020] text-gray-500 hover:text-gray-300 transition"
+            title={emailDarkMode ? "Switch to Light Email view" : "Switch to Dark Email view"}
+          >
+            {emailDarkMode ? (
+              // Sun icon for switching to light mode
+              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707-.707M6.343 17.657l-.707-.707m12.728 0l-.707.707M6.343 6.343l-.707.707M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+              </svg>
+            ) : (
+              // Moon icon for switching to dark mode
+              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
+              </svg>
+            )}
+          </button>
+
           {/* Star Button */}
           <button 
             onClick={handleToggleStar}
@@ -357,7 +494,11 @@ export default function ReadingPane() {
             ref={iframeRef}
             srcDoc={emailDetails.bodyHtml}
             sandbox="allow-same-origin"
-            className="w-full border-0 bg-transparent"
+            className="w-full border-0 bg-white rounded-lg shadow-lg overflow-hidden"
+            style={{
+              filter: emailDarkMode ? 'invert(0.9) hue-rotate(180deg)' : 'none',
+              transition: 'filter 0.2s ease',
+            }}
             title="Email Body"
           />
         ) : emailDetails.bodyText ? (

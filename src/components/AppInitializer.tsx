@@ -7,10 +7,12 @@ import Sidebar from './Sidebar';
 import { listen } from '@tauri-apps/api/event';
 import { getUnreadCounts } from '@/lib/gmail';
 import { useRouter } from 'next/navigation';
+import { useToast } from '@/store/toastStore';
 
 export default function AppInitializer({ children }: { children: React.ReactNode }) {
   const { accounts, isLoading, loadAccounts, setUnreadCount, setHealthStatus } = useAccountStore();
   const router = useRouter();
+  const addToast = useToast();
 
   useEffect(() => {
     loadAccounts();
@@ -49,6 +51,17 @@ export default function AppInitializer({ children }: { children: React.ReactNode
       router.push('/settings');
     });
 
+    // Listen to scheduled send failures
+    const unlistenScheduledFail = listen<{ id: string; subject: string; error: string }>(
+      'scheduled_send_failed',
+      (event) => {
+        addToast(`Failed to send scheduled email: "${event.payload.subject}". ${event.payload.error}`, {
+          label: 'View in Settings',
+          onClick: () => router.push('/settings'),
+        });
+      }
+    );
+
     // Load initial unread counts
     getUnreadCounts().then((counts) => {
       Object.entries(counts).forEach(([accountId, count]) => {
@@ -63,14 +76,22 @@ export default function AppInitializer({ children }: { children: React.ReactNode
       unlistenHealth.then((f) => f());
       unlistenSnooze.then((f) => f());
       unlistenNav.then((f) => f());
+      unlistenScheduledFail.then((f) => f());
     };
-  }, [setUnreadCount, setHealthStatus, router]);
+  }, [setUnreadCount, setHealthStatus, router, addToast]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         router.push('/compose');
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        const searchInput = document.getElementById('axiom-search-input');
+        if (searchInput) {
+          searchInput.focus();
+          (searchInput as HTMLInputElement).select();
+        }
       }
     };
     window.addEventListener('keydown', handler);
