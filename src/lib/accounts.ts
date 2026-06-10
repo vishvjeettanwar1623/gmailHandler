@@ -16,7 +16,7 @@ function mapPayloadToAccount(payload: Record<string, unknown>, index: number): A
     email: payload.email as string,
     displayName: payload.display_name as string,
     avatarUrl: payload.avatar_url as string | undefined,
-    color: COLOR_SEQUENCE[index % COLOR_SEQUENCE.length],
+    color: (payload.color as AccountColor) || COLOR_SEQUENCE[index % COLOR_SEQUENCE.length],
     isPrimary: payload.is_primary as boolean,
     addedAt: payload.added_at as number,
     healthStatus: payload.health_status as Account['healthStatus'],
@@ -48,4 +48,15 @@ export async function removeAccount(accountId: string): Promise<void> {
 // Tauri handles refresh transparently — this always returns a usable token.
 export async function getValidToken(accountId: string): Promise<string> {
   return invoke<string>('get_valid_token', { accountId });
+}
+
+export async function updateAccountColor(
+  accountId: string,
+  color: AccountColor
+): Promise<void> {
+  await invoke('update_account_color', { accountId, color });
+}
+
+export async function cancelOAuth(): Promise<void> {
+  await invoke('cancel_oauth_flow');
 }
