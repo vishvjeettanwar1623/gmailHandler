@@ -29,6 +29,8 @@ interface AccountState {
     status: Account['healthStatus'],
     message?: string
   ) => void;
+
+  setAccountColor: (accountId: string, color: Account['color']) => void;
 }
 
 export const useAccountStore = create<AccountState>((set) => ({
@@ -83,6 +85,14 @@ export const useAccountStore = create<AccountState>((set) => ({
         a.id === accountId
           ? { ...a, healthStatus: status, healthMessage: message }
           : a
+      ),
+    }));
+  },
+
+  setAccountColor: (accountId, color) => {
+    set((state) => ({
+      accounts: state.accounts.map((a) =>
+        a.id === accountId ? { ...a, color } : a
       ),
     }));
   },

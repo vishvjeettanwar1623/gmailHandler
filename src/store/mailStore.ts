@@ -7,11 +7,19 @@ interface MailState {
   activeAccountId: string | null;
   activeCategory: EmailCategory;
   isLoading: boolean;
-  setEmails: (emails: Email[]) => void;
+  searchQuery: string;
+  searchResults: Email[];
+  isSearching: boolean;
+  isSearchActive: boolean;
+  setEmails: (emails: Email[] | ((prev: Email[]) => Email[])) => void;
   selectEmail: (id: string | null) => void;
   setActiveAccount: (accountId: string | null) => void;
   setActiveCategory: (category: EmailCategory) => void;
   markAsRead: (emailId: string) => void;
+  setSearchQuery: (query: string) => void;
+  setSearchResults: (results: Email[]) => void;
+  setIsSearching: (val: boolean) => void;
+  clearSearch: () => void;
 }
 
 export const useMailStore = create<MailState>((set) => ({
@@ -20,9 +28,15 @@ export const useMailStore = create<MailState>((set) => ({
   activeAccountId: null,
   activeCategory: 'primary',
   isLoading: false,
+  searchQuery: '',
+  searchResults: [],
+  isSearching: false,
+  isSearchActive: false,
 
   setEmails: (emails) => {
-    set({ emails });
+    set((state) => ({
+      emails: typeof emails === 'function' ? emails(state.emails) : emails,
+    }));
   },
 
   selectEmail: (id) => {
@@ -44,4 +58,9 @@ export const useMailStore = create<MailState>((set) => ({
       ),
     }));
   },
+
+  setSearchQuery: (query) => set({ searchQuery: query }),
+  setSearchResults: (results) => set({ searchResults: results }),
+  setIsSearching: (val) => set({ isSearching: val }),
+  clearSearch: () => set({ searchQuery: '', searchResults: [], isSearchActive: false, isSearching: false }),
 }));
