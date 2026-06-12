@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use tauri::AppHandle;
 use tauri_plugin_shell::ShellExt;
 use crate::token_store::StoredToken;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub static OAUTH_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct TokenResponse {
@@ -63,53 +66,77 @@ pub fn wait_for_callback(expected_state: &str) -> Result<String, String> {
     let listener = TcpListener::bind(format!("127.0.0.1:{}", crate::OAUTH_REDIRECT_PORT))
         .map_err(|e| format!("Failed to bind port {}: {}", crate::OAUTH_REDIRECT_PORT, e))?;
     
-    for stream in listener.incoming() {
-        let mut stream = stream.map_err(|e| format!("Stream error: {}", e))?;
-        let mut buffer = [0; 2048];
-        let bytes_read = stream.read(&mut buffer).map_err(|e| format!("Read error: {}", e))?;
-        let request = String::from_utf8_lossy(&buffer[..bytes_read]);
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    
+    let start = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(120); // 2 minutes timeout
+    
+    loop {
+        if OAUTH_CANCELLED.load(Ordering::Relaxed) {
+            OAUTH_CANCELLED.store(false, Ordering::Relaxed);
+            return Err("Authentication cancelled by user".to_string());
+        }
+
+        if start.elapsed() > timeout {
+            return Err("Authentication timed out (2 minutes limit)".to_string());
+        }
         
-        if let Some(first_line) = request.lines().next() {
-            let parts: Vec<&str> = first_line.split_whitespace().collect();
-            if parts.len() >= 2 && parts[0] == "GET" {
-                let path = parts[1];
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
                 
-                let code = extract_query_param(path, "code");
-                let state = extract_query_param(path, "state");
+                let mut buffer = [0; 2048];
+                let bytes_read = stream.read(&mut buffer).map_err(|e| format!("Read error: {}", e))?;
+                let request = String::from_utf8_lossy(&buffer[..bytes_read]);
                 
-                if code.is_none() || state.is_none() {
-                    let response = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<html><body><h2>Error: Missing parameters</h2></body></html>";
-                    let _ = stream.write_all(response.as_bytes());
-                    return Err("Missing code or state in callback".to_string());
+                if let Some(first_line) = request.lines().next() {
+                    let parts: Vec<&str> = first_line.split_whitespace().collect();
+                    if parts.len() >= 2 && parts[0] == "GET" {
+                        let path = parts[1];
+                        
+                        let code = extract_query_param(path, "code");
+                        let state = extract_query_param(path, "state");
+                        
+                        if code.is_none() || state.is_none() {
+                            let response = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<html><body><h2>Error: Missing parameters</h2></body></html>";
+                            let _ = stream.write_all(response.as_bytes());
+                            return Err("Missing code or state in callback".to_string());
+                        }
+                        
+                        let state_val = state.unwrap();
+                        if state_val != expected_state {
+                            let response = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<html><body><h2>Error: State mismatch</h2></body></html>";
+                            let _ = stream.write_all(response.as_bytes());
+                            return Err(format!("State mismatch: expected {}, got {}", expected_state, state_val));
+                        }
+                        
+                        let code_val = code.unwrap();
+                        let body = "<html><body><h2>Axiom Mail: authentication successful. You can close this tab.</h2></body></html>";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                            Content-Type: text/html\r\n\
+                            Content-Length: {}\r\n\
+                            Connection: close\r\n\r\n\
+                            {}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        
+                        return Ok(code_val);
+                    }
                 }
-                
-                let state_val = state.unwrap();
-                if state_val != expected_state {
-                    let response = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<html><body><h2>Error: State mismatch</h2></body></html>";
-                    let _ = stream.write_all(response.as_bytes());
-                    return Err(format!("State mismatch: expected {}, got {}", expected_state, state_val));
-                }
-                
-                let code_val = code.unwrap();
-                let body = "<html><body><h2>Axiom Mail: authentication successful. You can close this tab.</h2></body></html>";
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\n\
-                    Content-Type: text/html\r\n\
-                    Content-Length: {}\r\n\
-                    Connection: close\r\n\r\n\
-                    {}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
-                
-                return Ok(code_val);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => {
+                return Err(format!("Listener accept error: {}", e));
             }
         }
     }
-    
-    Err("Listener closed without request".to_string())
 }
 
 fn extract_query_param(url: &str, param: &str) -> Option<String> {
@@ -177,6 +204,8 @@ pub fn run_oauth_flow(app_handle: AppHandle) -> Result<StoredToken, String> {
     let (verifier, challenge) = generate_pkce_pair();
     let state = uuid::Uuid::new_v4().to_string();
     let auth_url = build_auth_url(&challenge, &state);
+    
+    OAUTH_CANCELLED.store(false, Ordering::Relaxed);
     
     // Open system browser using tauri-plugin-shell
     app_handle.shell().open(&auth_url, None)
